@@ -6,7 +6,6 @@ license-file = "LICENSE"
 rust-version = "1.94.0"
 description = "Rust library for loading, structuring and querying astronomical observation datasets — with trajectory grouping, multi-observer support, and efficient lookups."
 repository = "https://github.com/FusRoman/photom"
-homepage = "https://github.com/FusRoman/photom"
 documentation = "https://docs.rs/photom"
 keywords = [
     "astronomy",

@@ -2,6 +2,18 @@
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-21
+
+### Added
+- Slice-level batch RMS correction, for observations of one object that do not sit in one dataset with a trajectory index (e.g. the detections of one object spread over the per-night datasets of a survey stream), in `observer::error_model` (re-exported there):
+  - `batch_rms_factors(observations, error_model, gap_max)`: the factor of each observation of one object, in input order; batches by observer and `gap_max`, duplicate rows counted once, exactly as `ModelCorrection::apply_batch_rms_correction`.
+  - `batch_rms_corrected(observations, error_model, gap_max)`: copies of the observations with `ra_error` and `dec_error` multiplied by their factor; the originals are untouched.
+  - `batch_rms_factor(error_model, n)`: the factor of a batch of `n` distinct detections.
+  - `apply_batch_rms_correction` now uses `batch_rms_factors` on each trajectory, so both paths give the same errors by construction (checked by a property test); its results are unchanged.
+
+### Changed
+- `apply_batch_rms_correction` orders the observations of a batch with `f64::total_cmp`: a `NaN` epoch no longer panics.
+
 ## [1.1.0] - 2026-11-06
 
 ### Added

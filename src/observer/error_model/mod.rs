@@ -41,7 +41,9 @@
 //!   the Fink broker `diaSource` alert stream, not an external publication
 pub mod model_correction;
 mod vfcc17;
-pub use model_correction::ModelCorrection;
+pub use model_correction::{
+    ModelCorrection, batch_rms_corrected, batch_rms_factor, batch_rms_factors,
+};
 
 use std::{collections::HashMap, fmt, str::FromStr};
 
