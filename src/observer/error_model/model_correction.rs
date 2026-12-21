@@ -210,6 +210,123 @@ fn detection_identity(obs: &Observation) -> (Option<ObserverId>, u64, u64, u64, 
     )
 }
 
+/// Correction factor of a batch of `n` distinct detections under `error_model`.
+///
+/// See [`ModelCorrection::apply_batch_rms_correction`] for the table of
+/// factors: $\sqrt{n}$, or $\sqrt{n / 4}$ under `VFCC17` for $n \geq 5$.
+/// A batch of one detection (or none) has factor 1.
+///
+/// # Arguments
+///
+/// - `error_model` — the astrometric error model.
+/// - `n` — number of distinct detections in the batch.
+///
+/// # Returns
+///
+/// The factor applied to both `ra_error` and `dec_error`.
+pub fn batch_rms_factor(error_model: ObsErrorModel, n: usize) -> f64 {
+    match error_model {
+        ObsErrorModel::VFCC17 if n >= 5 => (n as f64 * 0.25).sqrt(),
+        _ => (n.max(1) as f64).sqrt(),
+    }
+}
+
+/// Batch RMS correction factors of the observations of **one object**.
+///
+/// The slice-level form of [`ModelCorrection::apply_batch_rms_correction`],
+/// for observations that do not sit in one dataset with a trajectory index
+/// (for instance the detections of one object spread over the per-night
+/// datasets of a survey stream). All of `observations` are taken as one
+/// object: batches are formed by observer and by `gap_max`, and duplicate
+/// rows of one detection count once, exactly as in the dataset method.
+///
+/// # Arguments
+///
+/// - `observations` — the observations of one object, in any order.
+/// - `error_model` — the astrometric error model giving the factor.
+/// - `gap_max` — maximum time gap (days) between two consecutive observations
+///   of one batch.
+///
+/// # Returns
+///
+/// The factor of each observation, in the order of `observations`. Multiply
+/// both `ra_error` and `dec_error` by it, or use [`batch_rms_corrected`].
+pub fn batch_rms_factors(
+    observations: &[&Observation],
+    error_model: ObsErrorModel,
+    gap_max: f64,
+) -> Vec<f64> {
+    let mut order: Vec<usize> = (0..observations.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let (oa, ob) = (observations[a], observations[b]);
+        oa.observer
+            .cmp(&ob.observer)
+            .then_with(|| oa.mjd_tt.total_cmp(&ob.mjd_tt))
+    });
+
+    let mut factors = vec![1.0; observations.len()];
+    let mut batch_start = 0usize;
+    for j in 1..=order.len() {
+        let boundary = j == order.len() || {
+            let prev = observations[order[j - 1]];
+            let curr = observations[order[j]];
+            prev.observer != curr.observer || (curr.mjd_tt - prev.mjd_tt) > gap_max
+        };
+        if !boundary {
+            continue;
+        }
+        let batch = &order[batch_start..j];
+        batch_start = j;
+
+        // Count distinct physical detections, not raw rows (see "Duplicate
+        // detections" in `apply_batch_rms_correction`).
+        let mut keys: Vec<_> = batch
+            .iter()
+            .map(|&k| detection_identity(observations[k]))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+
+        let factor = batch_rms_factor(error_model, keys.len());
+        for &k in batch {
+            factors[k] = factor;
+        }
+    }
+    factors
+}
+
+/// Copies of the observations of **one object** with batch-corrected
+/// uncertainties.
+///
+/// [`batch_rms_factors`] applied to copies: each copy has its `ra_error` and
+/// `dec_error` multiplied by its factor; everything else is unchanged. The
+/// originals are left untouched, so the same detection can be fitted in
+/// several hypotheses with different batch contexts.
+///
+/// # Arguments
+///
+/// See [`batch_rms_factors`].
+///
+/// # Returns
+///
+/// The corrected copies, in the order of `observations`.
+pub fn batch_rms_corrected(
+    observations: &[&Observation],
+    error_model: ObsErrorModel,
+    gap_max: f64,
+) -> Vec<Observation> {
+    observations
+        .iter()
+        .zip(batch_rms_factors(observations, error_model, gap_max))
+        .map(|(&obs, factor)| {
+            let mut corrected = obs.clone();
+            corrected.equ_coord.ra_error *= factor;
+            corrected.equ_coord.dec_error *= factor;
+            corrected
+        })
+        .collect()
+}
+
 impl ModelCorrection for ObsDataset {
     fn apply_model_errors(mut self) -> Self {
         let model_data = match &self.observer_dataset.mpc_error_model {
@@ -288,62 +405,35 @@ impl ModelCorrection for ObsDataset {
             }
         }
 
-        // Single allocation: sort indices by (group, observer, mjd_tt) so that
-        // every batch is a contiguous slice of `sorted_indices`.
+        // Every group (one trajectory, or one singleton) is a contiguous run of
+        // `sorted_indices`; each run is corrected by `batch_rms_factors`, the
+        // same pure function as the slice-level API, so both paths agree by
+        // construction.
         let mut sorted_indices: Vec<usize> = (0..n_obs).collect();
-        sorted_indices.sort_unstable_by(|&a, &b| {
-            let oa = &self.observations[a];
-            let ob = &self.observations[b];
-            group_of[a]
-                .cmp(&group_of[b])
-                .then_with(|| oa.observer.cmp(&ob.observer))
-                .then_with(|| oa.mjd_tt.partial_cmp(&ob.mjd_tt).unwrap())
-        });
+        sorted_indices.sort_unstable_by_key(|&idx| group_of[idx]);
 
-        // ── Walk the sorted indices, flushing one batch at a time ────────────
-        //
-        // A batch ends at `j` when the run of observations that started at
-        // `batch_start` cannot be extended: end of data, a change of group, a
-        // change of observer, or a time gap greater than `gap_max`.
-        let mut batch_start = 0usize;
+        let mut group_start = 0usize;
         for j in 1..=n_obs {
-            let boundary = j == n_obs || {
-                let prev = &self.observations[sorted_indices[j - 1]];
-                let curr = &self.observations[sorted_indices[j]];
-                group_of[sorted_indices[j - 1]] != group_of[sorted_indices[j]]
-                    || prev.observer != curr.observer
-                    || (curr.mjd_tt - prev.mjd_tt) > gap_max
-            };
-
+            let boundary =
+                j == n_obs || group_of[sorted_indices[j - 1]] != group_of[sorted_indices[j]];
             if !boundary {
                 continue;
             }
-
-            // Count distinct physical detections, not raw rows: the same
-            // detection may appear more than once in this slice (see
-            // "Duplicate detections" above), and must not inflate `n`.
-            let n = {
-                let mut keys: Vec<_> = sorted_indices[batch_start..j]
-                    .iter()
-                    .map(|&idx| detection_identity(&self.observations[idx]))
-                    .collect();
-                keys.sort_unstable();
-                keys.dedup();
-                keys.len()
-            };
-            let factor = match error_model {
-                ObsErrorModel::VFCC17 if n >= 5 => (n as f64 * 0.25).sqrt(),
-                _ => (n as f64).sqrt(),
-            };
-            // Skip the write-back for size-1 batches (factor == 1.0), which are
-            // the overwhelming majority once grouping is per-object.
-            if factor != 1.0 {
-                for &idx in &sorted_indices[batch_start..j] {
+            let run = &sorted_indices[group_start..j];
+            group_start = j;
+            if run.len() < 2 {
+                continue;
+            }
+            let group: Vec<&Observation> = run.iter().map(|&idx| &self.observations[idx]).collect();
+            let factors = batch_rms_factors(&group, error_model, gap_max);
+            for (&idx, factor) in run.iter().zip(factors) {
+                // Size-1 batches (factor 1) are the overwhelming majority once
+                // grouping is per-object: skip their write-back.
+                if factor != 1.0 {
                     self.observations[idx].equ_coord.ra_error *= factor;
                     self.observations[idx].equ_coord.dec_error *= factor;
                 }
             }
-            batch_start = j;
         }
 
         self
@@ -1452,6 +1542,173 @@ mod test_batch_rms_correction {
                         by_id[bid], 1e-6 * expected_b
                     );
                 }
+            }
+        }
+    }
+
+    // ── Slice-level API: batch_rms_factor / batch_rms_factors / batch_rms_corrected ──
+
+    #[test]
+    fn batch_rms_factor_follows_the_model_table() {
+        for n in 0..=4 {
+            let expected = (n.max(1) as f64).sqrt();
+            assert_eq!(batch_rms_factor(ObsErrorModel::FCCT14, n), expected);
+            assert_eq!(batch_rms_factor(ObsErrorModel::VFCC17, n), expected);
+        }
+        for n in [5usize, 8, 40] {
+            assert_eq!(
+                batch_rms_factor(ObsErrorModel::FCCT14, n),
+                (n as f64).sqrt()
+            );
+            assert_eq!(
+                batch_rms_factor(ObsErrorModel::VFCC17, n),
+                (n as f64 * 0.25).sqrt()
+            );
+        }
+    }
+
+    /// The placed observations of `inputs`, through a dataset without index.
+    fn placed(inputs: Vec<ObservationInput>) -> ObsDataset {
+        dataset_no_traj_index(inputs)
+    }
+
+    #[test]
+    fn slice_factors_batch_by_night_and_observer() {
+        let site_a = Some(ObserverId::MpcCode(*b"A01"));
+        let site_b = Some(ObserverId::MpcCode(*b"B01"));
+        let ds = placed(vec![
+            // night 1, site A: 3 detections
+            obs(0, site_a, 59000.00),
+            obs(1, site_a, 59000.01),
+            obs(2, site_a, 59000.02),
+            // night 1, site B: 1 detection
+            obs(3, site_b, 59000.015),
+            // night 2, site A: 2 detections
+            obs(4, site_a, 59001.00),
+            obs(5, site_a, 59001.01),
+        ]);
+        let observations: Vec<&Observation> = ds.iter_observations().collect();
+        let factors = batch_rms_factors(&observations, ObsErrorModel::FCCT14, 8.0 / 24.0);
+        let s3 = 3.0_f64.sqrt();
+        let s2 = 2.0_f64.sqrt();
+        assert_eq!(factors, vec![s3, s3, s3, 1.0, s2, s2]);
+    }
+
+    #[test]
+    fn slice_factors_of_nothing_is_nothing() {
+        assert!(batch_rms_factors(&[], ObsErrorModel::FCCT14, 8.0 / 24.0).is_empty());
+        assert!(batch_rms_corrected(&[], ObsErrorModel::FCCT14, 8.0 / 24.0).is_empty());
+    }
+
+    #[test]
+    fn corrected_copies_change_only_the_uncertainties() {
+        let site = Some(ObserverId::MpcCode(*b"A01"));
+        let ds = placed(vec![obs(0, site, 59000.0), obs(1, site, 59000.01)]);
+        let observations: Vec<&Observation> = ds.iter_observations().collect();
+
+        let corrected = batch_rms_corrected(&observations, ObsErrorModel::FCCT14, 8.0 / 24.0);
+
+        let s2 = 2.0_f64.sqrt();
+        for (copy, original) in corrected.iter().zip(&observations) {
+            assert_eq!(copy.id(), original.id());
+            assert_eq!(copy.mjd_tt(), original.mjd_tt());
+            assert_eq!(copy.observer_id(), original.observer_id());
+            assert_eq!(copy.equ_coord().ra, original.equ_coord().ra);
+            assert_eq!(copy.equ_coord().dec, original.equ_coord().dec);
+            assert_eq!(
+                copy.equ_coord().ra_error,
+                original.equ_coord().ra_error * s2
+            );
+            assert_eq!(
+                copy.equ_coord().dec_error,
+                original.equ_coord().dec_error * s2
+            );
+        }
+        // The originals are untouched.
+        assert_eq!(observations[0].equ_coord().ra_error, 1e-6);
+    }
+
+    /// Observations of one object: up to 3 sites, epochs over a few nights.
+    fn one_object_inputs() -> impl Strategy<Value = Vec<ObservationInput>> {
+        prop::collection::vec((0u8..3, 0.0..5.0f64, 1e-7..1e-5f64), 1..=24).prop_map(|rows| {
+            rows.into_iter()
+                .enumerate()
+                .map(|(i, (site, t, err))| {
+                    let observer = Some(ObserverId::MpcCode([b'S', b'0', b'0' + site]));
+                    obs_with_errors(i as u64, observer, 59000.0 + t, 0.5, err, 0.3, err)
+                })
+                .collect()
+        })
+    }
+
+    fn any_error_model() -> impl Strategy<Value = ObsErrorModel> {
+        prop_oneof![Just(ObsErrorModel::FCCT14), Just(ObsErrorModel::VFCC17)]
+    }
+
+    proptest! {
+        /// On the observations of one trajectory, the slice-level correction
+        /// gives exactly the errors of the dataset method.
+        #[test]
+        fn prop_slice_correction_matches_the_dataset_method(
+            inputs in one_object_inputs(),
+            model in any_error_model(),
+            gap_max in 0.05..1.0f64,
+        ) {
+            let by_dataset = dataset(inputs.clone())
+                .with_error_model(model)
+                .apply_batch_rms_correction(gap_max);
+
+            let ds = placed(inputs);
+            let observations: Vec<&Observation> = ds.iter_observations().collect();
+            let corrected = batch_rms_corrected(&observations, model, gap_max);
+
+            for copy in &corrected {
+                let reference = by_dataset.get_observation(*copy.id()).unwrap();
+                prop_assert_eq!(copy.equ_coord().ra_error, reference.equ_coord().ra_error);
+                prop_assert_eq!(copy.equ_coord().dec_error, reference.equ_coord().dec_error);
+            }
+        }
+
+        /// The factors follow the observations: permuting the input permutes
+        /// the output.
+        #[test]
+        fn prop_slice_factors_do_not_depend_on_the_input_order(
+            inputs in one_object_inputs(),
+            model in any_error_model(),
+            seed in any::<u64>(),
+        ) {
+            let ds = placed(inputs);
+            let observations: Vec<&Observation> = ds.iter_observations().collect();
+            let factors = batch_rms_factors(&observations, model, 8.0 / 24.0);
+
+            // A deterministic shuffle from `seed`.
+            let mut order: Vec<usize> = (0..observations.len()).collect();
+            let mut state = seed | 1;
+            for i in (1..order.len()).rev() {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                order.swap(i, (state % (i as u64 + 1)) as usize);
+            }
+            let shuffled: Vec<&Observation> = order.iter().map(|&k| observations[k]).collect();
+            let shuffled_factors = batch_rms_factors(&shuffled, model, 8.0 / 24.0);
+
+            for (position, &k) in order.iter().enumerate() {
+                prop_assert_eq!(shuffled_factors[position], factors[k]);
+            }
+        }
+
+        /// A factor is never below 1, and is 1 for an observation alone in its
+        /// batch.
+        #[test]
+        fn prop_slice_factors_are_at_least_one(
+            inputs in one_object_inputs(),
+            model in any_error_model(),
+        ) {
+            let ds = placed(inputs);
+            let observations: Vec<&Observation> = ds.iter_observations().collect();
+            for factor in batch_rms_factors(&observations, model, 8.0 / 24.0) {
+                prop_assert!(factor >= 1.0);
             }
         }
     }
